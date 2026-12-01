@@ -1,5 +1,10 @@
 import jsPDF from 'jspdf';
 import { buildKvPdfFilename } from './emailTemplateVars';
+import {
+  pricesForOrder,
+  resolveArbeitszeitFromPrices,
+  buildArbeitenWithPrices
+} from './fixedPrices';
 
 export const FREIGABE_OPTIONS = [
   'Keine angabe',
@@ -430,10 +435,13 @@ doc.setLineWidth(0.25); // Die Linie wird etwas dicker
     setItemText();
     yRight += linePad + 0.8;
 
-    const pdfCustomRows = data.customArbeiten.filter((r) => r.checked && ((r.label && r.label.trim()) || (r.price && String(r.price).trim())));
+    const pdfCustomRows = (data.customArbeiten || []).filter((r) => r.checked && ((r.label && r.label.trim()) || (r.price && String(r.price).trim())));
+    const arbeitenList = Array.isArray(data.arbeitenCatalog) && data.arbeitenCatalog.length
+      ? data.arbeitenCatalog
+      : buildArbeitenWithPrices(ARBEITEN, data.fixedPrices || {});
 
     let maxLabelWidth = 0;
-    ARBEITEN.forEach(a => {
+    arbeitenList.forEach(a => {
       const labelForWidth = (a.key === 'nearcom' && data.pdfVersion < 2) ? 'nEARcom-Reparaturpauschale' : a.label;
       const labelWidth = doc.getTextWidth(labelForWidth);
       if (labelWidth > maxLabelWidth) maxLabelWidth = labelWidth;
@@ -443,9 +451,9 @@ doc.setLineWidth(0.25); // Die Linie wird etwas dicker
       if (w > maxLabelWidth) maxLabelWidth = w;
     });
 
-    const nearcomIdx = ARBEITEN.findIndex((a) => a.key === 'nearcom');
-    const arbeitenBefore = ARBEITEN.slice(0, nearcomIdx + 1);
-    const arbeitenAfter = ARBEITEN.slice(nearcomIdx + 1);
+    const nearcomIdx = arbeitenList.findIndex((a) => a.key === 'nearcom');
+    const arbeitenBefore = arbeitenList.slice(0, nearcomIdx + 1);
+    const arbeitenAfter = arbeitenList.slice(nearcomIdx + 1);
 
     const drawArbeitPdfRow = (a) => {
       const checked = !!data.arbeiten[a.key];
@@ -589,16 +597,14 @@ export function mapRepairOrderToPdfData(order, arbeitszeitFallback = 22) {
     }
   });
 
-  const isAt = (order.country || 'DE') === 'AT';  const resolveDeArbeitszeit = () => {
-    const typ = String(order.ido_hdo || '').toUpperCase();
-    if (typ === 'IDO') return 26;
-    if (typ === 'HDO') return 22;
-    if (typ === 'SCHWIERIG') return 32;
-    return Number(arbeitszeitFallback) || 22;
-  };
-  const arbeitszeit = isAt
-    ? (Number(order.austria_arbeitszeit) || 26)
-    : resolveDeArbeitszeit();
+  // Snapshot am Auftrag → sonst LEGACY (nie aktuelle Settings — alte PDFs bleiben stabil)
+  const fixedPrices = pricesForOrder(order, { forNewOrder: false });
+  const arbeitszeit = resolveArbeitszeitFromPrices(fixedPrices, {
+    country: order.country || 'DE',
+    idoHdo: order.ido_hdo || 'IDO',
+    austriaArbeitszeit: order.austria_arbeitszeit || '26'
+  }) || Number(arbeitszeitFallback) || 22;
+  const arbeitenCatalog = buildArbeitenWithPrices(ARBEITEN, fixedPrices);
 
   return {
     selectedCustomer: order.customers || null,
@@ -635,6 +641,8 @@ export function mapRepairOrderToPdfData(order, arbeitszeitFallback = 22) {
     arbeiten: arbeitenMap,
     arbeitenManual,
     customArbeiten,
+    fixedPrices,
+    arbeitenCatalog,
     arbeitszeit,
     net: Number(order.nettopreis) || 0,
     porto: Number(order.porto) || 0,

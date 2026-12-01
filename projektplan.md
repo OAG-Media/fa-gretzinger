@@ -107,12 +107,20 @@ App läuft produktiv auf Vercel (`fa-gretzinger.vercel.app`), Daten in Supabase 
 - `customers` / `repair_orders` / `country_settings`: nur **authenticated**
 - Alte `localStorage`-only-Sessions werden verworfen (erneut anmelden)
 
+## Erledigt (2026-12-01 Fixpreise konfigurierbar)
+- Tabelle `fixed_price_settings` + Spalte `repair_orders.fixed_prices` (Snapshot)
+- Einstellungen: alle Fixpreise global **oder** pro Land (DE/AT), Speichern nur für **neue** KVs
+- KV-Form/PDF/Rechnung: Preise aus Snapshot; ohne Snapshot → LEGACY (alte KVs unverändert)
+- Bleistift am Auftrag: sofort speichern; wenn verrechnet → Warnung + Rechnung mitziehen oder Abbrechen
+- **Noch nicht deployed** — Commit/Push erst nach Freigabe
+
 ## Offen / Hinweise
 - Optional: Postgres-Upgrade in Supabase Dashboard; HaveIBeenPwned / MFA später
 - Eventuell bestehende Entwürfe mit doppelter Nummer-Historie manuell prüfen
 - Production Branch in Vercel sollte `master` sein (sonst nur Preview)
 - **Security-Deploy:** Auth+RLS ist in Supabase schon live; App-Code zuerst auf Localhost testen, dann auf `master` pushen
 - **Backup / NAS:** Tägliche lokale Sicherheitskopie der Supabase-Daten (importierbares ZIP) auf NAS – Angst vor Totalverlust berechtigt; Dashboard-Backups allein reichen nicht (nicht downloadbar / Free oft ohne). Geplant: `pg_dump` → ZIP → NAS via Windows-Aufgabenplanung. Datenmenge klein (~250 Kunden, ~3.5k Aufträge, ~330 Rechnungen). Setup noch offen (NAS-Pfad, DB-Passwort sicher hinterlegen).
+- Fixpreise: Localhost testen, dann Commit + Push auf `master`
 
 ## E-Rechnung / Pflicht ab 01.01.2028 — Gap-Analyse
 **Kurzantwort: Noch nicht erfüllt.** Aktuell nur klassisches **PDF** (`jsPDF`) — das gilt **nicht** als E-Rechnung.

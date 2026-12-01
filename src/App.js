@@ -34,6 +34,21 @@ import {
   ARBEITEN
 } from './repairOrderPdfExport';
 import {
+  LEGACY_FIXED_PRICES,
+  FIXED_PRICE_FIELDS,
+  emptyPriceMap,
+  normalizePriceMap,
+  resolveSettingsPrices,
+  pricesForOrder,
+  buildArbeitenWithPrices,
+  computeRepairNetPorto,
+  formatEuro,
+  loadFixedPriceSettings,
+  saveFixedPriceSettings,
+  findInvoiceLinkForRepairOrder,
+  updateInvoiceItemForRepairOrder
+} from './fixedPrices';
+import {
   toAuthEmail,
   roleFromSessionUser,
   getStoredRole,
@@ -123,11 +138,26 @@ const countryToCode = (value, fallback = 'DE') =>
 const MAX_CUSTOM_ARBEITEN = 3;
 const PDF_VERSION_CURRENT = 2;
 
-// Settings: manage country tax / porto / arbeitszeit defaults
+const PencilIconSmall = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+  </svg>
+);
+
+// Settings: manage country tax / porto / arbeitszeit defaults + Fixpreise
 const EinstellungenPage = ({ navigate }) => {
   const [countries, setCountries] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [priceSettings, setPriceSettings] = useState({
+    id: null,
+    per_country: false,
+    global_prices: emptyPriceMap(),
+    de_prices: emptyPriceMap(),
+    at_prices: emptyPriceMap()
+  });
+  const [priceTab, setPriceTab] = useState('global'); // global | DE | AT
   const [form, setForm] = useState({
     country_code: '',
     country_label: '',
@@ -139,12 +169,14 @@ const EinstellungenPage = ({ navigate }) => {
   const loadCountries = async () => {
     try {
       setLoading(true);
-      const { data, error } = await supabase
-        .from('country_settings')
-        .select('*')
-        .order('sort_order', { ascending: true });
+      const [{ data, error }, prices] = await Promise.all([
+        supabase.from('country_settings').select('*').order('sort_order', { ascending: true }),
+        loadFixedPriceSettings()
+      ]);
       if (error) throw error;
       setCountries(data || []);
+      setPriceSettings(prices);
+      setPriceTab(prices.per_country ? 'DE' : 'global');
     } catch (error) {
       console.error('Error loading country settings:', error);
       alert('Fehler beim Laden der Ländereinstellungen: ' + error.message);
@@ -156,6 +188,38 @@ const EinstellungenPage = ({ navigate }) => {
   useEffect(() => {
     loadCountries();
   }, []);
+
+  const activePriceMapKey = !priceSettings.per_country
+    ? 'global_prices'
+    : (priceTab === 'AT' ? 'at_prices' : 'de_prices');
+
+  const setActivePriceField = (key, value) => {
+    setPriceSettings((prev) => ({
+      ...prev,
+      [activePriceMapKey]: {
+        ...prev[activePriceMapKey],
+        [key]: value
+      }
+    }));
+  };
+
+  const handleSaveFixedPrices = async () => {
+    try {
+      setSaving(true);
+      const saved = await saveFixedPriceSettings(priceSettings);
+      setPriceSettings({
+        ...saved,
+        global_prices: normalizePriceMap(saved.global_prices),
+        de_prices: normalizePriceMap(saved.de_prices),
+        at_prices: normalizePriceMap(saved.at_prices)
+      });
+      alert('Fixpreise gespeichert.\n\nWichtig: Bestehende KVs und Rechnungen bleiben unverändert. Neue Preise gelten nur für neue Aufträge.');
+    } catch (error) {
+      alert('Fehler beim Speichern der Fixpreise: ' + error.message);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSave = async (country) => {
     try {
@@ -300,6 +364,80 @@ const EinstellungenPage = ({ navigate }) => {
             Hinzufügen
           </button>
         </div>
+      </div>
+
+      <div style={{ background: 'white', border: '1px solid #e0e0e0', borderRadius: 8, padding: '1.5rem', marginTop: '1.5rem' }}>
+        <h2 style={{ color: '#1d426a', marginTop: 0 }}>Fixpreise (KV / Rechnung)</h2>
+        <p style={{ color: '#666', fontSize: 14, marginTop: 0 }}>
+          Diese Preise gelten nur für <strong>neue</strong> Reparaturaufträge / KVs.
+          Bereits gespeicherte KVs und Rechnungen bleiben unverändert, bis am Auftrag manuell per Bleistift angepasst wird.
+        </p>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontSize: 14 }}>
+          <input
+            type="checkbox"
+            checked={!!priceSettings.per_country}
+            onChange={(e) => {
+              const on = e.target.checked;
+              setPriceSettings((prev) => ({ ...prev, per_country: on }));
+              setPriceTab(on ? 'DE' : 'global');
+            }}
+          />
+          Preise getrennt nach Land (DE / AT) pflegen
+        </label>
+
+        {priceSettings.per_country && (
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+            {['DE', 'AT'].map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setPriceTab(tab)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: 6,
+                  border: priceTab === tab ? '2px solid #1d426a' : '1px solid #ccc',
+                  background: priceTab === tab ? '#e8eef5' : '#fff',
+                  cursor: 'pointer',
+                  fontWeight: priceTab === tab ? 600 : 400
+                }}
+              >
+                {tab === 'DE' ? 'Deutschland' : 'Österreich'}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: '8px 12px', maxWidth: 520, alignItems: 'center' }}>
+          {FIXED_PRICE_FIELDS
+            .filter((f) => {
+              if (!priceSettings.per_country) return true;
+              if (f.group === 'arbeiten' || f.group === 'freigabe' || f.group === 'porto') return true;
+              if (priceTab === 'AT') return f.group === 'arbeitszeit_at';
+              return f.group === 'arbeitszeit_de';
+            })
+            .map((f) => (
+              <React.Fragment key={f.key}>
+                <label style={{ fontSize: 14, color: '#333' }}>{f.label}</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={priceSettings[activePriceMapKey]?.[f.key] ?? ''}
+                  onChange={(e) => setActivePriceField(f.key, e.target.value)}
+                  style={{ padding: '6px 8px', border: '1px solid #ccc', borderRadius: 4, textAlign: 'right' }}
+                />
+              </React.Fragment>
+            ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={handleSaveFixedPrices}
+          disabled={saving || loading}
+          style={{ marginTop: 16, padding: '8px 16px', background: '#1d426a', color: 'white', border: 'none', borderRadius: 6, cursor: 'pointer' }}
+        >
+          Fixpreise speichern
+        </button>
       </div>
     </div>
   );
@@ -8344,6 +8482,13 @@ function AppContent() {
   const [pdfVersion, setPdfVersion] = useState(PDF_VERSION_CURRENT);
   // Länder aus Einstellungen (Fallback: COUNTRY_OPTIONS)
   const [countryOptions, setCountryOptions] = useState(COUNTRY_OPTIONS);
+  // Fixpreise: Settings nur für NEUE KVs; Snapshot am Auftrag schützt alte
+  const [fixedPriceSettings, setFixedPriceSettings] = useState(null);
+  const [fixedPrices, setFixedPrices] = useState(() => emptyPriceMap(LEGACY_FIXED_PRICES));
+  const [hasPriceSnapshot, setHasPriceSnapshot] = useState(false);
+  const [editingFixedKey, setEditingFixedKey] = useState(null);
+  const [editingFixedDraft, setEditingFixedDraft] = useState('');
+  const [savingFixedPrice, setSavingFixedPrice] = useState(false);
 
   // Add New Akustiker Modal State
   const [showAddAkustikerModal, setShowAddAkustikerModal] = useState(false);
@@ -8382,15 +8527,18 @@ function AppContent() {
     loadCustomers();
   }, []);
 
-  // Load country defaults from Einstellungen (porto / arbeitszeit / tax)
+  // Load country defaults + Fixpreis-Settings (Settings nur Defaults für neue Aufträge)
   useEffect(() => {
-    const loadCountrySettings = async () => {
+    const loadCountryAndPriceSettings = async () => {
       try {
-        const { data, error } = await supabase
-          .from('country_settings')
-          .select('*')
-          .eq('active', true)
-          .order('sort_order', { ascending: true });
+        const [{ data, error }, prices] = await Promise.all([
+          supabase
+            .from('country_settings')
+            .select('*')
+            .eq('active', true)
+            .order('sort_order', { ascending: true }),
+          loadFixedPriceSettings()
+        ]);
         if (error) throw error;
         if (data && data.length > 0) {
           setCountryOptions(data.map((c) => ({
@@ -8401,12 +8549,21 @@ function AppContent() {
             tax_rate: parseFloat(c.tax_rate) || 0
           })));
         }
+        setFixedPriceSettings(prices);
       } catch (err) {
-        console.warn('country_settings nicht ladbar, nutze Fallback:', err.message);
+        console.warn('country_settings/fixed_prices nicht ladbar, nutze Fallback:', err.message);
       }
     };
-    loadCountrySettings();
+    loadCountryAndPriceSettings();
   }, []);
+
+  // Nur NEUE Aufträge: Settings/Land → Fixpreise. Bestehende (edit) nie überschreiben.
+  useEffect(() => {
+    if (isEditing || isDuplicating || editingOrderId) return;
+    if (!fixedPriceSettings) return;
+    setFixedPrices(resolveSettingsPrices(fixedPriceSettings, country || 'DE'));
+    setHasPriceSnapshot(true);
+  }, [country, fixedPriceSettings, isEditing, isDuplicating, editingOrderId]);
 
   // Reset handler
   const handleReset = () => {
@@ -8452,6 +8609,17 @@ function AppContent() {
     setUnrepariertKostenlos(false);
     setCustomArbeiten([]);
     setPdfVersion(PDF_VERSION_CURRENT);
+    setEditingFixedKey(null);
+    setEditingFixedDraft('');
+    const resetCountry = 'DE';
+    setCountry(resetCountry);
+    if (fixedPriceSettings) {
+      setFixedPrices(resolveSettingsPrices(fixedPriceSettings, resetCountry));
+      setHasPriceSnapshot(true);
+    } else {
+      setFixedPrices(emptyPriceMap(LEGACY_FIXED_PRICES));
+      setHasPriceSnapshot(false);
+    }
     
     // Reset editing state
     setIsEditing(false);
@@ -8509,6 +8677,14 @@ function AppContent() {
     setKostenvoranschlagAmount(order.kostenvoranschlag_amount || '');
     setUnrepariertKostenlos(!!order.unrepariert_kostenlos);
     setPdfVersion(order.pdf_version != null ? order.pdf_version : 1);
+
+    // Snapshot am Auftrag → sonst LEGACY (Settings greifen hier bewusst NICHT)
+    const snap = order.fixed_prices;
+    const hasSnap = snap && typeof snap === 'object' && Object.keys(snap).length > 0;
+    setFixedPrices(pricesForOrder(order, { forNewOrder: false }));
+    setHasPriceSnapshot(!!hasSnap);
+    setEditingFixedKey(null);
+    setEditingFixedDraft('');
 
     if (order['ausgeführte_arbeiten']) {
       const arbeitenData = order['ausgeführte_arbeiten'];
@@ -8607,6 +8783,15 @@ function AppContent() {
       setReklamationDate('');
       setGarantieDate('');
       setWerkstattDate('');
+
+      // Neue KV → aktuelle Settings-Preise (nicht Snapshot vom alten Auftrag)
+      const dupCountry = order.country || 'DE';
+      if (fixedPriceSettings) {
+        setFixedPrices(resolveSettingsPrices(fixedPriceSettings, dupCountry));
+      } else {
+        setFixedPrices(emptyPriceMap(LEGACY_FIXED_PRICES));
+      }
+      setHasPriceSnapshot(true);
 
       setIsDuplicating(true);
       setIsEditing(false);
@@ -8830,7 +9015,9 @@ function AppContent() {
         austria_arbeitszeit: austriaArbeitszeit || '26',
         country: country || 'DE',
         unrepariert_kostenlos: freigabe === 'Unrepariert zurückschicken' ? !!unrepariertKostenlos : false,
-        pdf_version: isEditing ? (pdfVersion || 1) : PDF_VERSION_CURRENT
+        pdf_version: isEditing ? (pdfVersion || 1) : PDF_VERSION_CURRENT,
+        // Snapshot nur wenn vorhanden/neu — alte KVs ohne Snapshot bleiben ohne fixed_prices
+        ...(hasPriceSnapshot ? { fixed_prices: normalizePriceMap(fixedPrices) } : {})
       };
 
       const { data: currentOrder } = await supabase
@@ -9013,7 +9200,9 @@ function AppContent() {
         austria_arbeitszeit: austriaArbeitszeit || '26',
         country: country || 'DE',
         unrepariert_kostenlos: freigabe === 'Unrepariert zurückschicken' ? !!unrepariertKostenlos : false,
-        pdf_version: isEditing ? (pdfVersion || 1) : PDF_VERSION_CURRENT
+        pdf_version: isEditing ? (pdfVersion || 1) : PDF_VERSION_CURRENT,
+        // Neue Aufträge immer mit Snapshot; bestehende nur wenn bereits Snapshot / Pencil
+        ...((!isEditing || hasPriceSnapshot) ? { fixed_prices: normalizePriceMap(fixedPrices) } : {})
       };
 
       // Add version tracking and timestamp for updates
@@ -9441,75 +9630,188 @@ function AppContent() {
     );
   }
 
-  // Calculation
+  // Calculation — immer aus Snapshot/Legacy-Map (Settings nur wenn bereits in fixedPrices für neue KVs)
   const countryObj = countryOptions.find((c) => c.key === country) || COUNTRY_OPTIONS.find((c) => c.key === country);
-  let net = 0;
-  let porto = countryObj ? countryObj.porto : 0;
-  let arbeitszeit = countryObj ? countryObj.arbeitszeit : 0;
+  const arbeitenCatalog = buildArbeitenWithPrices(ARBEITEN, fixedPrices);
+  const totals = computeRepairNetPorto({
+    prices: fixedPrices,
+    country,
+    countryPortoDefault: countryObj ? countryObj.porto : 0,
+    idoHdo,
+    austriaArbeitszeit,
+    freigabe,
+    unrepariertKostenlos,
+    kulanz,
+    kulanzPorto,
+    manualPorto,
+    arbeiten,
+    arbeitenManual,
+    customArbeiten,
+    arbeitenCatalog: ARBEITEN
+  });
+  const net = totals.net;
+  const porto = totals.porto;
+  const arbeitszeit = totals.arbeitszeit;
 
-  // Apply IDO/HDO pricing for Germany only (IDO=26, HDO=22)
-  if (country === 'DE') {
-    if (idoHdo === 'IDO') {
-      arbeitszeit = 26.0;
-    } else if (idoHdo === 'HDO') {
-      arbeitszeit = 22.0;
-    } else if (idoHdo === 'SCHWIERIG') {
-      arbeitszeit = 32.0;
+  const startFixedPriceEdit = (key) => {
+    setEditingFixedKey(key);
+    const v = fixedPrices?.[key];
+    setEditingFixedDraft(v != null ? String(v).replace('.', ',') : '');
+  };
+
+  const cancelFixedPriceEdit = () => {
+    setEditingFixedKey(null);
+    setEditingFixedDraft('');
+  };
+
+  const commitFixedPriceEdit = async (key, rawValue) => {
+    const n = parseFloat(String(rawValue).replace(',', '.'));
+    if (!Number.isFinite(n) || n < 0) {
+      alert('Bitte einen gültigen Preis eingeben.');
+      return;
     }
-  }
-  
-  // Apply Austrian arbeitszeit selection
-  if (country === 'AT') {
-    arbeitszeit = parseFloat(austriaArbeitszeit) || 26.0;
-  }
+    const prevPrices = fixedPrices;
+    const nextPrices = normalizePriceMap({ ...fixedPrices, [key]: n });
+    const nextTotals = computeRepairNetPorto({
+      prices: nextPrices,
+      country,
+      countryPortoDefault: countryObj ? countryObj.porto : 0,
+      idoHdo,
+      austriaArbeitszeit,
+      freigabe,
+      unrepariertKostenlos,
+      kulanz,
+      kulanzPorto,
+      manualPorto,
+      arbeiten,
+      arbeitenManual,
+      customArbeiten,
+      arbeitenCatalog: ARBEITEN
+    });
 
-  // Apply Porto toggle for all procedure types
-  if (kulanzPorto === 'nein') {
-    porto = 0;
-  } else if (kulanzPorto === 'austria' && country === 'AT') {
-    porto = 14.90; // Special Austrian rate (only for Austria)
-  } else if (kulanzPorto === 'manual' && manualPorto) {
-    porto = parseFloat(manualPorto) || 0; // Manual porto amount
-  }
-
-  if (freigabe === 'Unrepariert zurückschicken') {
-    if (unrepariertKostenlos) {
-      net = 0;
-      // Porto bleibt über Porto & Verpackung wählbar
-    } else {
-      net = 14.50;
+    // Noch nicht gespeicherter Auftrag: nur lokal
+    if (!isEditing || !editingOrderId) {
+      setFixedPrices(nextPrices);
+      setHasPriceSnapshot(true);
+      cancelFixedPriceEdit();
+      setHasUnsavedChanges(true);
+      return;
     }
-  } else if (freigabe === 'Verschrotten') {
-    net = 0;
-    porto = 0;
-  } else if (freigabe === 'Garantie' || freigabe === 'Reklamation') {
-    // For Garantie and Reklamation, keep checkboxes checked but set net to 0
-    net = 0;
-    // Keep porto calculation from country settings
-  } else if (!kulanz) {
-    ARBEITEN.forEach((a) => {
-      if (arbeiten[a.key]) {
-        if (a.price) {
-          if (a.price === 'country') net += arbeitszeit;
-          else net += a.price;
-        } else {
-          // Manual field
-          const val = arbeitenManual[a.key];
-          if (val) net += parseFloat(val.replace(',', '.')) || 0;
+
+    try {
+      setSavingFixedPrice(true);
+      const link = await findInvoiceLinkForRepairOrder(editingOrderId);
+      let updateInvoice = false;
+      if (link) {
+        const invLabel = link.invoices?.invoice_number || link.invoice_id;
+        const ok = window.confirm(
+          `Dieser Auftrag ist bereits verrechnet (Rechnung ${invLabel}).\n\n` +
+          `OK = Preisänderung speichern und in der Rechnung ebenfalls durchführen\n` +
+          `Abbrechen = keine Änderung`
+        );
+        if (!ok) {
+          cancelFixedPriceEdit();
+          return;
         }
+        updateInvoice = true;
       }
-    });
-    // Custom Zusatzpositionen
-    customArbeiten.forEach((row) => {
-      if (row.checked && row.price) {
-        net += parseFloat(String(row.price).replace(',', '.')) || 0;
+
+      setFixedPrices(nextPrices);
+      setHasPriceSnapshot(true);
+
+      const { data: currentOrder } = await supabase
+        .from('repair_orders')
+        .select('version')
+        .eq('id', editingOrderId)
+        .single();
+
+      const { error } = await supabase
+        .from('repair_orders')
+        .update({
+          fixed_prices: nextPrices,
+          nettopreis: nextTotals.net,
+          porto: nextTotals.porto,
+          version: (currentOrder?.version || 0) + 1,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', editingOrderId);
+      if (error) throw error;
+
+      if (updateInvoice) {
+        await updateInvoiceItemForRepairOrder({
+          repairOrderId: editingOrderId,
+          repairAmount: nextTotals.net,
+          porto: nextTotals.porto
+        });
       }
-    });
-    // net is now the base price only - DO NOT add porto here
-  } else if (kulanz) {
-    net = 0;
-    // For kulanz, net remains 0, porto is handled separately
-  }
+
+      cancelFixedPriceEdit();
+      setHasUnsavedChanges(false);
+    } catch (err) {
+      console.error('Fixpreis speichern fehlgeschlagen:', err);
+      setFixedPrices(prevPrices);
+      alert('Fehler beim Speichern des Fixpreises: ' + (err.message || err));
+    } finally {
+      setSavingFixedPrice(false);
+    }
+  };
+
+  const renderFixedPricePencil = (priceKey) => {
+    if (editingFixedKey === priceKey) {
+      return (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 6 }}>
+          <input
+            type="text"
+            inputMode="decimal"
+            value={editingFixedDraft}
+            onChange={(e) => setEditingFixedDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitFixedPriceEdit(priceKey, editingFixedDraft);
+              if (e.key === 'Escape') cancelFixedPriceEdit();
+            }}
+            disabled={savingFixedPrice}
+            style={{ width: 64, padding: '2px 4px', fontSize: 13, textAlign: 'right' }}
+            autoFocus
+          />
+          <button
+            type="button"
+            disabled={savingFixedPrice}
+            onClick={() => commitFixedPriceEdit(priceKey, editingFixedDraft)}
+            style={{ fontSize: 12, padding: '2px 6px', cursor: 'pointer' }}
+          >
+            OK
+          </button>
+          <button
+            type="button"
+            disabled={savingFixedPrice}
+            onClick={cancelFixedPriceEdit}
+            style={{ fontSize: 12, padding: '2px 6px', cursor: 'pointer' }}
+          >
+            ×
+          </button>
+        </span>
+      );
+    }
+    return (
+      <button
+        type="button"
+        title="Fixpreis für diesen Auftrag ändern"
+        onClick={() => startFixedPriceEdit(priceKey)}
+        style={{
+          marginLeft: 6,
+          border: 'none',
+          background: 'transparent',
+          color: '#1d426a',
+          cursor: 'pointer',
+          padding: 2,
+          display: 'inline-flex',
+          alignItems: 'center'
+        }}
+      >
+        <PencilIconSmall />
+      </button>
+    );
+  };
 
 //--------------------------------------------------------------------------------------------------------------------------------------------------------------------
 //--------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -9554,6 +9856,8 @@ function AppContent() {
       arbeiten,
       arbeitenManual,
       customArbeiten,
+      fixedPrices,
+      arbeitenCatalog,
       arbeitszeit,
       net,
       porto,
@@ -10343,14 +10647,20 @@ function AppContent() {
                       gap: '8px'
                     }}>
                       {opt === 'Unrepariert zurückschicken' && (
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
-                          <input
-                            type="checkbox"
-                            checked={unrepariertKostenlos}
-                            onChange={(e) => setUnrepariertKostenlos(e.target.checked)}
-                          />
-                          Kostenlos
-                        </label>
+                        <>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
+                            <span>Fixpreis: {formatEuro(fixedPrices.unrepariert_zurueck)}</span>
+                            {renderFixedPricePencil('unrepariert_zurueck')}
+                          </div>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
+                            <input
+                              type="checkbox"
+                              checked={unrepariertKostenlos}
+                              onChange={(e) => setUnrepariertKostenlos(e.target.checked)}
+                            />
+                            Kostenlos
+                          </label>
+                        </>
                       )}
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <span style={{ fontSize: '14px', minWidth: '30px' }}>per:</span>
@@ -10632,7 +10942,7 @@ function AppContent() {
             {country === 'DE' && (
               <div style={boxStyle}>
                 <div style={{ fontWeight: 600, marginBottom: 8, textAlign: 'left' }}>Arbeitszeit Typ:</div>
-                <div style={{ display: 'flex', gap: 16 }}>
+                <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <input 
                       type="radio" 
@@ -10641,7 +10951,8 @@ function AppContent() {
                       onChange={() => handleIdoHdo('HDO')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}>HDO (22,00 €)</span>
+                    <span style={{ fontSize: 14 }}>HDO ({formatEuro(fixedPrices.arbeitszeit_hdo)})</span>
+                    {renderFixedPricePencil('arbeitszeit_hdo')}
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <input 
@@ -10651,7 +10962,8 @@ function AppContent() {
                       onChange={() => handleIdoHdo('IDO')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}>IDO (26,00 €)</span>
+                    <span style={{ fontSize: 14 }}>IDO ({formatEuro(fixedPrices.arbeitszeit_ido)})</span>
+                    {renderFixedPricePencil('arbeitszeit_ido')}
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <input 
@@ -10661,7 +10973,8 @@ function AppContent() {
                       onChange={() => handleIdoHdo('SCHWIERIG')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}>Schwierige Fälle (32,00 €)</span>
+                    <span style={{ fontSize: 14 }}>Schwierige Fälle ({formatEuro(fixedPrices.arbeitszeit_schwierig)})</span>
+                    {renderFixedPricePencil('arbeitszeit_schwierig')}
                   </label>
                 </div>
               </div>
@@ -10671,7 +10984,7 @@ function AppContent() {
             {country === 'AT' && (
               <div style={boxStyle}>
                 <div style={{ fontWeight: 600, marginBottom: 8, textAlign: 'left' }}>Arbeitszeit Typ (Österreich):</div>
-                <div style={{ display: 'flex', gap: 16 }}>
+                <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <input 
                       type="radio" 
@@ -10680,7 +10993,8 @@ function AppContent() {
                       onChange={() => setAustriaArbeitszeit('22')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}> 22,00 €</span>
+                    <span style={{ fontSize: 14 }}>{formatEuro(fixedPrices.arbeitszeit_at_22)}</span>
+                    {renderFixedPricePencil('arbeitszeit_at_22')}
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     <input 
@@ -10690,7 +11004,8 @@ function AppContent() {
                       onChange={() => setAustriaArbeitszeit('26')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}> 26,00 €</span>
+                    <span style={{ fontSize: 14 }}>{formatEuro(fixedPrices.arbeitszeit_at_26)}</span>
+                    {renderFixedPricePencil('arbeitszeit_at_26')}
                   </label>
                 </div>
               </div>
@@ -10723,7 +11038,7 @@ function AppContent() {
                     cursor: 'help',
                     position: 'relative'
                   }}
-                  title="Fehlerdiagnose (3,50€) • Reinigung (5,00€) • Kleinmaterial (2,00€) • Arbeitszeit (je nach Typ) • Endkontrolle (3,00€)"
+                  title={`Fehlerdiagnose (${formatEuro(fixedPrices.fehlerdiagnose)}) • Reinigung (${formatEuro(fixedPrices.reinigung)}) • Kleinmaterial (${formatEuro(fixedPrices.kleinmaterial)}) • Arbeitszeit (je nach Typ) • Endkontrolle (${formatEuro(fixedPrices.endkontrolle)})`}
                 >
                   i
                 </div>
@@ -10734,22 +11049,31 @@ function AppContent() {
               <div style={{ fontWeight: 600, marginBottom: 8, textAlign: 'left' }}>Ausgeführte Arbeiten:</div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
                 {(() => {
-                  const nearcomIdx = ARBEITEN.findIndex((a) => a.key === 'nearcom');
-                  const before = ARBEITEN.slice(0, nearcomIdx + 1);
-                  const after = ARBEITEN.slice(nearcomIdx + 1);
+                  const nearcomIdx = arbeitenCatalog.findIndex((a) => a.key === 'nearcom');
+                  const before = arbeitenCatalog.slice(0, nearcomIdx + 1);
+                  const after = arbeitenCatalog.slice(nearcomIdx + 1);
+                  // Arbeitszeit-Preis per Bleistift bei Typ-Auswahl (IDO/HDO/AT), nicht nochmal hier
+                  const fixedArbeitKeys = {
+                    fehlerdiagnose: 'fehlerdiagnose',
+                    reinigung: 'reinigung',
+                    kleinmaterial: 'kleinmaterial',
+                    endkontrolle: 'endkontrolle'
+                  };
                   const renderArbeitRow = (a) => {
                   const checked = !!arbeiten[a.key];
                   const showPrice = !hideFields && a.price && a.price !== 'country';
                   const showCountryPrice = !hideFields && a.price === 'country';
                   const showInput = !hideFields && !a.price;
+                  const pencilKey = fixedArbeitKeys[a.key];
                   return (
                     <div key={a.key} style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 16, textAlign: 'left', minHeight: 36, width: '100%' }}>
                       <input type="checkbox" checked={checked} onChange={() => handleArbeiten(a.key)} disabled={isDisabled} style={{ alignSelf: 'center', flexShrink: 0 }} />
                       <span style={{ flex: 1, minWidth: 0, paddingRight: 10, alignSelf: 'center', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.label}</span>
                       {(showPrice || showCountryPrice) && (
                         <div style={{ display: 'flex', alignItems: 'center', fontSize: 15, color: checked ? '#222' : '#888', marginLeft: 'auto', flexShrink: 0 }}>
-                          <span>{showPrice ? a.price.toFixed(2).replace('.', ',') : arbeitszeit.toFixed(2).replace('.', ',')}</span>
+                          <span>{showPrice ? Number(a.price).toFixed(2).replace('.', ',') : arbeitszeit.toFixed(2).replace('.', ',')}</span>
                           <span style={{ marginLeft: 4 }}>€</span>
+                          {pencilKey && renderFixedPricePencil(pencilKey)}
                         </div>
                       )}
                       {showInput && (
@@ -10920,7 +11244,8 @@ function AppContent() {
                       onChange={() => handleKulanzPorto('austria')}
                       style={{ margin: 0 }}
                     /> 
-                    <span style={{ fontSize: 14 }}>Porto 14,90€</span>
+                    <span style={{ fontSize: 14 }}>Porto {formatEuro(fixedPrices.porto_at_special)}</span>
+                    {renderFixedPricePencil('porto_at_special')}
                   </label>
                 )}
                 <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
